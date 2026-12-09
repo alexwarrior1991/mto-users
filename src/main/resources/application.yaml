@@ -122,11 +122,31 @@ app:
     # Vacio por defecto: la aplicacion arranca (el token se pide en la primera llamada) y esa
     # primera llamada falla con un 502 que dice por que. Con el secreto mal, lo mismo.
     admin-client-secret: ${KEYCLOAK_ADMIN_CLIENT_SECRET:}
-    # Timeouts del cliente HTTP hacia Keycloak. Una administracion de usuarios que se queda
-    # colgada porque Keycloak no responde es peor que un 503 inmediato.
+    # Timeouts del cliente HTTP hacia Keycloak (tambien los de su peticion de token). Una
+    # administracion de usuarios que se queda colgada porque Keycloak no responde es peor que un
+    # 503 inmediato. Los tres juntos (esperar una conexion del pool, conectar, y cada lectura del
+    # socket) quedan por debajo de los 15 s que mto-gateway espera por la peticion; read-timeout
+    # es por lectura, no de la respuesta entera. Cero o negativo impide arrancar: seria no tener plazo.
     connect-timeout: ${KEYCLOAK_CONNECT_TIMEOUT:2s}
-    read-timeout: ${KEYCLOAK_READ_TIMEOUT:10s}
+    read-timeout: ${KEYCLOAK_READ_TIMEOUT:8s}
+    # Esperar una conexion libre del pool. Sin esto no habia plazo: con el pool ocupado por un
+    # Keycloak lento, cada peticion nueva esperaba sin limite.
+    connection-checkout-timeout: ${KEYCLOAK_CONNECTION_CHECKOUT_TIMEOUT:2s}
     pool-size: ${KEYCLOAK_POOL_SIZE:10}
+    # El circuito 'keycloak' alrededor de toda llamada a la Admin API: con Keycloak caido, pasados
+    # los umbrales las llamadas fallan al instante con el 503 KC-503 de siempre. Cuenta como fallo
+    # que Keycloak no responda o responda 5xx; un 404, un 409 o un 400 no cuentan. No corta una
+    # llamada en curso (no hay timeout aqui): las mutaciones no son idempotentes.
+    circuit-breaker:
+      sliding-window-size: ${APP_KEYCLOAK_CB_SLIDING_WINDOW_SIZE:10}
+      minimum-number-of-calls: ${APP_KEYCLOAK_CB_MINIMUM_NUMBER_OF_CALLS:5}
+      failure-rate-threshold: ${APP_KEYCLOAK_CB_FAILURE_RATE_THRESHOLD:50}
+      wait-duration-in-open-state: ${APP_KEYCLOAK_CB_WAIT_DURATION_IN_OPEN_STATE:30s}
+    # La descarga del JWK Set con el que se validan los tokens (Spring Security): 30 s y 30 s por
+    # defecto, el doble de lo que espera el gateway.
+    http:
+      jwk-set-connect-timeout: ${KEYCLOAK_JWK_SET_CONNECT_TIMEOUT:2s}
+      jwk-set-read-timeout: ${KEYCLOAK_JWK_SET_READ_TIMEOUT:3s}
     # Clientes cuyos roles esta API se niega a listar y a asignar. manage-users permite mapear
     # cualquier rol, realm-admin incluido: esta lista es lo que impide que users-roles-write se
     # convierta en administrador del realm.

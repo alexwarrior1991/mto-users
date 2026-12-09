@@ -13,13 +13,20 @@ import com.alejandro.mtousers.exception.RoleNotFoundException;
 import com.alejandro.mtousers.exception.SessionNotFoundException;
 import com.alejandro.mtousers.exception.UserAlreadyExistsException;
 import com.alejandro.mtousers.exception.UserNotFoundException;
+import com.alejandro.mtousers.configuration.keycloak.KeycloakAdminClientConfiguration;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import jakarta.ws.rs.BadRequestException;
+import jakarta.ws.rs.ClientErrorException;
 import jakarta.ws.rs.InternalServerErrorException;
 import jakarta.ws.rs.NotAuthorizedException;
 import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.ProcessingException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import org.apache.http.conn.ConnectionPoolTimeoutException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.keycloak.admin.client.Keycloak;
@@ -41,14 +48,22 @@ import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -58,7 +73,9 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -80,6 +97,8 @@ class KeycloakAdminClientGatewayTest {
     private final RolesResource realmRoles = mock(RolesResource.class);
 
     private KeycloakAdminClientGateway gateway;
+    /** El circuito tal como lo arma la configuracion real, con sus umbrales por defecto (5 llamadas, 50 %). */
+    private CircuitBreaker circuitBreaker;
 
     @BeforeEach
     void setUp() {
@@ -89,7 +108,9 @@ class KeycloakAdminClientGatewayTest {
         when(realm.clients()).thenReturn(clients);
         when(realm.roles()).thenReturn(realmRoles);
         when(users.get(USER_ID)).thenReturn(user);
-        gateway = new KeycloakAdminClientGateway(keycloak, properties());
+        circuitBreaker = new KeycloakAdminClientConfiguration().keycloakCircuitBreakerRegistry(properties())
+                .circuitBreaker(KeycloakAdminClientConfiguration.KEYCLOAK_CIRCUIT_BREAKER);
+        gateway = new KeycloakAdminClientGateway(keycloak, properties(), circuitBreaker);
     }
 
     @Test
@@ -251,6 +272,149 @@ class KeycloakAdminClientGatewayTest {
         doThrow(new ProcessingException(new IOException(new SocketTimeoutException()))).when(user).toRepresentation();
         assertTrue(assertThrows(KeycloakUnavailableException.class, () -> gateway.findUser(USER_ID))
                 .getMessage().contains("SocketTimeoutException"));
+    }
+
+    /**
+     * Con Keycloak caido, tras los umbrales el circuito abre y la llamada siguiente es el mismo
+     * 503 KC-503 sin tocar a Keycloak: ni un hilo ni una conexion del pool esperando su plazo.
+     */
+    @Test
+    void aKeycloakThatDoesNotAnswerOpensTheCircuitAndTheNextCallIs503WithoutCallingIt() {
+        when(user.toRepresentation()).thenThrow(new ProcessingException(new SocketTimeoutException("Read timed out")));
+
+        for (int call = 0; call < 5; call++) {
+            assertThrows(KeycloakUnavailableException.class, () -> gateway.findUser(USER_ID));
+        }
+        assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState());
+
+        KeycloakUnavailableException open = assertThrows(KeycloakUnavailableException.class, () -> gateway.findUser(USER_ID));
+
+        assertEquals("KC-503", open.getErrorCode());
+        assertInstanceOf(CallNotPermittedException.class, open.getCause());
+        verify(user, times(5)).toRepresentation();
+        // Una mutacion tampoco sale: no se intenta nada contra un Keycloak que no contesta.
+        assertThrows(KeycloakUnavailableException.class, () -> gateway.deleteUser(USER_ID));
+        verify(user, never()).remove();
+    }
+
+    /** Un 5xx de Keycloak tambien es Keycloak fallando: 502 las primeras, y el circuito abre. */
+    @Test
+    void aKeycloakThatAnswers5xxOpensTheCircuitToo() {
+        when(user.toRepresentation()).thenThrow(new InternalServerErrorException());
+
+        for (int call = 0; call < 5; call++) {
+            assertThrows(KeycloakUpstreamException.class, () -> gateway.findUser(USER_ID));
+        }
+
+        assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState());
+        assertThrows(KeycloakUnavailableException.class, () -> gateway.findUser(USER_ID));
+    }
+
+    /**
+     * Un 404, un 409, un 400, un estado sin traduccion que no es 5xx o la cuenta de servicio
+     * rechazada son Keycloak respondiendo: el circuito los ignora y no abre por muchos que lleguen.
+     */
+    @Test
+    void theAnswersOfKeycloakThatAreNotAnOutageNeverOpenTheCircuit() {
+        when(user.toRepresentation()).thenThrow(new NotFoundException());
+        when(users.create(any())).thenReturn(json(409, Map.of("errorMessage", "User exists with same username")));
+        doThrow(new BadRequestException(json(400, Map.of("error", "invalidPasswordMinLengthMessage"))))
+                .when(user).resetPassword(any());
+        doThrow(new ClientErrorException(json(405, Map.of()))).when(user).logout();
+        doThrow(new NotAuthorizedException(json(401, Map.of("error", "invalid_client")))).when(user).remove();
+
+        for (int call = 0; call < 20; call++) {
+            assertThrows(UserNotFoundException.class, () -> gateway.findUser(USER_ID));
+            assertThrows(UserAlreadyExistsException.class, () -> gateway.createUser(user("ana")));
+            assertThrows(KeycloakRequestException.class, () -> gateway.resetPassword(USER_ID, "x", false));
+            assertThrows(KeycloakUpstreamException.class, () -> gateway.logoutUser(USER_ID));
+            assertThrows(KeycloakAccessException.class, () -> gateway.deleteUser(USER_ID));
+        }
+
+        assertEquals(CircuitBreaker.State.CLOSED, circuitBreaker.getState());
+        assertEquals(0, circuitBreaker.getMetrics().getNumberOfFailedCalls());
+        assertEquals(0, circuitBreaker.getMetrics().getNumberOfSuccessfulCalls(), "Ignoradas: ni fallo ni exito");
+        verify(user, times(20)).toRepresentation();
+    }
+
+    /**
+     * Con el pool de conexiones ocupado por un Keycloak que no contesta, la peticion siguiente
+     * esperaba una conexion libre sin plazo (RESTEasy no pone ninguno por defecto). Con {@code
+     * app.keycloak.connection-checkout-timeout} es 503 dentro de ese plazo, sin esperar a que la
+     * primera agote el suyo.
+     */
+    @Test
+    void aBusyConnectionPoolIs503WithinTheCheckoutTimeoutInsteadOfWaitingForAConnection() throws Exception {
+        CountDownLatch firstCallArrived = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/realms/mto/protocol/openid-connect/token", exchange -> respond(exchange, 200,
+                "{\"access_token\":\"the-token\",\"token_type\":\"Bearer\",\"expires_in\":300}"));
+        server.createContext("/admin/realms/mto/users/", exchange -> {
+            firstCallArrived.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.close();
+        });
+        server.start();
+        KeycloakAdminProperties properties = properties("http://127.0.0.1:" + server.getAddress().getPort(),
+                Duration.ofSeconds(4), Duration.ofMillis(300), 1);
+        Keycloak client = new KeycloakAdminClientConfiguration().keycloakAdminClient(properties);
+        try {
+            KeycloakAdminClientGateway wired = wiredGateway(client, properties);
+            Thread first = Thread.ofVirtual().start(() -> assertThrows(KeycloakUnavailableException.class, () -> wired.findUser("first")));
+            assertTrue(firstCallArrived.await(5, TimeUnit.SECONDS), "The first call never reached Keycloak");
+
+            KeycloakUnavailableException busy = assertTimeoutPreemptively(Duration.ofSeconds(2),
+                    () -> assertThrows(KeycloakUnavailableException.class, () -> wired.findUser("second")),
+                    "The call waits for a pooled connection without a timeout");
+
+            assertEquals("KC-503", busy.getErrorCode());
+            assertTrue(causedBy(busy, ConnectionPoolTimeoutException.class), "It is the pool that had no connection: " + busy);
+            release.countDown();
+            first.join(Duration.ofSeconds(10));
+        } finally {
+            release.countDown();
+            client.close();
+            server.stop(0);
+        }
+    }
+
+    /**
+     * El token de la cuenta de servicio lo pide el admin client con el mismo cliente HTTP: un
+     * Keycloak que acepta la conexion y no contesta al pedirselo es 503 dentro de {@code
+     * app.keycloak.read-timeout}, no una peticion colgada.
+     */
+    @Test
+    void aKeycloakThatAcceptsTheTokenRequestAndNeverAnswersIs503WithinTheReadTimeout() throws Exception {
+        try (ServerSocket mute = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            KeycloakAdminProperties properties = properties("http://127.0.0.1:" + mute.getLocalPort(),
+                    Duration.ofMillis(300), Duration.ofMillis(300), 2);
+            Keycloak client = new KeycloakAdminClientConfiguration().keycloakAdminClient(properties);
+            try {
+                KeycloakAdminClientGateway wired = wiredGateway(client, properties);
+
+                KeycloakUnavailableException down = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                        () -> assertThrows(KeycloakUnavailableException.class, () -> wired.findUser(USER_ID)),
+                        "The token request of the admin client has no timeout");
+
+                assertTrue(causedBy(down, SocketTimeoutException.class), "It is the read that timed out: " + down);
+            } finally {
+                client.close();
+            }
+        }
+    }
+
+    /** Un plazo a cero o negativo es, para el cliente HTTP, no tener plazo: no se arranca con el. */
+    @Test
+    void aTimeoutOfTheAdminClientThatIsNoneStopsTheStartup() {
+        assertThrows(IllegalArgumentException.class,
+                () -> properties("http://kc:8080", Duration.ZERO, Duration.ofSeconds(2), 10));
+        assertThrows(IllegalArgumentException.class,
+                () -> properties("http://kc:8080", Duration.ofSeconds(8), Duration.ofSeconds(-1), 10));
     }
 
     @Test
@@ -453,8 +617,38 @@ class KeycloakAdminClientGatewayTest {
     }
 
     private static KeycloakAdminProperties properties() {
-        return new KeycloakAdminProperties("http://kc:8080/", "mto", "mto-users-svc", "secret",
-                Duration.ofSeconds(2), Duration.ofSeconds(10), 10, List.of("realm-management"));
+        return properties("http://kc:8080/", Duration.ofSeconds(10), Duration.ofSeconds(2), 10);
+    }
+
+    private static KeycloakAdminProperties properties(String authServerUrl, Duration readTimeout, Duration checkoutTimeout, int poolSize) {
+        return new KeycloakAdminProperties(authServerUrl, "mto", "mto-users-svc", "secret",
+                Duration.ofSeconds(2), readTimeout, checkoutTimeout, poolSize,
+                new KeycloakAdminProperties.CircuitBreaker(10, 5, 50, Duration.ofSeconds(30)), List.of("realm-management"));
+    }
+
+    /** El gateway como lo arma la configuracion real: su cliente HTTP con sus plazos y su circuito. */
+    private static KeycloakAdminClientGateway wiredGateway(Keycloak client, KeycloakAdminProperties properties) {
+        KeycloakAdminClientConfiguration configuration = new KeycloakAdminClientConfiguration();
+        return (KeycloakAdminClientGateway) configuration.keycloakAdminGateway(client, properties,
+                configuration.keycloakCircuitBreakerRegistry(properties));
+    }
+
+    private static void respond(HttpExchange exchange, int status, String json) throws IOException {
+        byte[] body = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, body.length);
+        try (exchange) {
+            exchange.getResponseBody().write(body);
+        }
+    }
+
+    private static boolean causedBy(Throwable failure, Class<? extends Throwable> type) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Response json(int status, Map<String, String> body) {

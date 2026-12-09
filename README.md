@@ -57,8 +57,38 @@ interno; Spring Boot 4 gestiona Jackson 2 junto a Jackson 3, y la API se seriali
 Ninguna clase de la biblioteca sale de `keycloak/` y `mapper/`: los servicios hablan con la interfaz
 `KeycloakAdminGateway`, cuya única implementación traduce las excepciones JAX-RS del cliente a las
 de negocio. Los timeouts se fijan construyendo el cliente HTTP con `ResteasyClientBuilderImpl`
-(`app.keycloak.connect-timeout`, `read-timeout`, `pool-size`). Crear el bean no toca la red: el
-token se pide en la primera llamada, así que la aplicación arranca aunque Keycloak no esté listo.
+(`app.keycloak.connect-timeout`, `read-timeout`, `connection-checkout-timeout`, `pool-size`). Crear
+el bean no toca la red: el token se pide en la primera llamada, así que la aplicación arranca aunque
+Keycloak no esté listo.
+
+### Cuando Keycloak no contesta
+
+Una petición a esta API nunca espera a Keycloak sin plazo, y con Keycloak caído deja de intentarlo:
+
+- **Tres plazos en el cliente HTTP**, que valen también para la petición de token de la cuenta de
+  servicio (el `TokenManager` de la biblioteca la hace con el mismo cliente): conectar
+  (`connect-timeout`, 2 s), cada lectura del socket (`read-timeout`, 8 s) y esperar una conexión libre
+  del pool (`connection-checkout-timeout`, 2 s). Este último no tiene valor por defecto en RESTEasy
+  (`connectionCheckoutTimeoutMs = -1`, que deja sin plazo el `connectionRequestTimeout` de Apache
+  HttpClient): con las `pool-size` conexiones ocupadas por un Keycloak lento, cada petición nueva
+  esperaba una conexión sin límite. Los tres suman 12 s, por debajo de los 15 s que `mto-gateway`
+  espera por la petición. `read-timeout` es por lectura, no de la respuesta entera, y una operación
+  que hace varias llamadas a Keycloak no tiene un plazo total: cada llamada tiene el suyo. Un plazo
+  a cero o negativo impide arrancar (sería no tener plazo).
+- **El circuito `keycloak`** (Resilience4j) alrededor de toda llamada de `KeycloakAdminClientGateway`:
+  cuando de las últimas 10 llamadas (con 5 como mínimo) la mitad falla, abre 30 s y las llamadas
+  fallan al instante con el mismo 503 `KC-503`, sin ocupar un hilo ni una conexión hasta su plazo;
+  después deja pasar unas pocas de prueba (`app.keycloak.circuit-breaker.*`). Cuenta como fallo que
+  Keycloak no responda (`KC-503`) o responda un 5xx; un 404, un 409, un 400, cualquier otro estado
+  o la cuenta de servicio rechazada son Keycloak respondiendo y **no cuentan**, ni como fallo ni como
+  éxito. **No hay `TimeLimiter`**: el circuito decide si se llama, pero no corta una llamada en
+  curso, porque las mutaciones no son idempotentes y de una cortada no se sabría si Keycloak la
+  aplicó. Por eso es Resilience4j tal cual y no Spring Cloud CircuitBreaker, que envuelve cada
+  llamada en uno. Su estado sale en `/actuator/prometheus` (`resilience4j_circuitbreaker_state{name="keycloak"}`).
+- **El JWK Set** con el que se validan los tokens se descarga con 2 s de conexión y 3 s por lectura
+  (`app.keycloak.http.jwk-set-*`), no con los 30 s y 30 s del decodificador por defecto. Si Keycloak
+  no lo sirve y la clave del token no está ya en la caché del decodificador, el token se rechaza
+  (401); no se sirve un JWK Set caducado: Spring Security 7.1 no ofrece una forma limpia de hacerlo.
 
 ### Cuenta de servicio con permisos mínimos
 
@@ -103,7 +133,7 @@ con `errorCode` (estable), `correlationId`, `timestamp` y, en los 400 de validac
 | Usuario duplicado (username o email) | 409 | `USR-409` |
 | Keycloak rechaza la cuenta de servicio (secreto o roles de `realm-management`) | 502 | `KC-ACCESS` |
 | Keycloak responde con un error inesperado (500 sin SMTP, por ejemplo) | 502 | `KC-502` |
-| Keycloak no responde (conexión, timeout); lleva `Retry-After` | 503 | `KC-503` |
+| Keycloak no responde (conexión, timeout, pool de conexiones sin una libre) o el circuito `keycloak` está abierto; lleva `Retry-After` | 503 | `KC-503` |
 | Cualquier otra cosa, sin detalles | 500 | `APP-500` |
 
 ### Auditoría y correlación
@@ -591,6 +621,9 @@ consumidor lo copia como *fixture*.
 | `users_events_published_total` | Eventos confirmados por el broker |
 | `users_events_lost_total{reason}` | Eventos perdidos: `send-failed` (agotados los reintentos), `queue-full`, `shutdown` |
 | `users_events_queue_size` | Eventos esperando a salir |
+| `resilience4j_circuitbreaker_state{name="keycloak",state}` | El circuito hacia Keycloak: 1 en el estado en que está (`closed`, `open`, `half_open`) |
+| `resilience4j_circuitbreaker_calls_seconds_count{name="keycloak",kind}` | Llamadas a Keycloak por resultado (`successful`, `failed`, `ignored`) |
+| `resilience4j_circuitbreaker_not_permitted_calls_total{name="keycloak"}` | Llamadas que no salieron porque el circuito estaba abierto |
 
 ---
 
@@ -608,7 +641,10 @@ Todo se lee del entorno; [`.env.example`](.env.example) lo lista completo.
 | `KEYCLOAK_REALM` | `mto` | Realm que se administra |
 | `KEYCLOAK_ADMIN_CLIENT_ID` | `mto-users-svc` | Cliente confidencial con cuenta de servicio |
 | `KEYCLOAK_ADMIN_CLIENT_SECRET` | *(vacío; `mto-users-svc-secret` en `dev`)* | Su secreto. Vacío deja arrancar y hace fallar la primera llamada con un 502 que dice por qué |
-| `KEYCLOAK_CONNECT_TIMEOUT` / `KEYCLOAK_READ_TIMEOUT` / `KEYCLOAK_POOL_SIZE` | `2s` / `10s` / `10` | Cliente HTTP hacia Keycloak |
+| `KEYCLOAK_CONNECT_TIMEOUT` / `KEYCLOAK_READ_TIMEOUT` / `KEYCLOAK_POOL_SIZE` | `2s` / `8s` / `10` | Cliente HTTP hacia Keycloak: conectar, cada lectura del socket y conexiones simultáneas |
+| `KEYCLOAK_CONNECTION_CHECKOUT_TIMEOUT` | `2s` | Esperar una conexión libre de ese pool; pasado, 503 `KC-503` |
+| `APP_KEYCLOAK_CB_SLIDING_WINDOW_SIZE` / `APP_KEYCLOAK_CB_MINIMUM_NUMBER_OF_CALLS` / `APP_KEYCLOAK_CB_FAILURE_RATE_THRESHOLD` / `APP_KEYCLOAK_CB_WAIT_DURATION_IN_OPEN_STATE` | `10` / `5` / `50` / `30s` | Umbrales del circuito `keycloak` |
+| `KEYCLOAK_JWK_SET_CONNECT_TIMEOUT` / `KEYCLOAK_JWK_SET_READ_TIMEOUT` | `2s` / `3s` | Descarga del JWK Set con el que se validan los tokens |
 | `APP_PROFILES_PREFIX` / `APP_PROFILES_EXCLUDED` | `mto-` / *(vacío)* | Qué roles de realm son perfiles |
 | `APP_SECURITY_EXPOSE_API_DOCS` | `false` (`true` en `dev`) | Swagger sin token |
 | `SPRING_RABBITMQ_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` / `_VIRTUAL_HOST` | `localhost` / `5672` / `guest` / `guest` / `/` (en `prod`, usuario y contraseña sin valor por defecto) | El broker de `mto-platform` |

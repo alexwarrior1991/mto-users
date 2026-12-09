@@ -966,7 +966,8 @@ class BusinessLayerTest {
 
     private static KeycloakAdminProperties keycloakProperties() {
         return new KeycloakAdminProperties("http://kc:8080", "mto", "mto-users-svc", "secret",
-                Duration.ofSeconds(2), Duration.ofSeconds(10), 10, List.of("realm-management", "broker"));
+                Duration.ofSeconds(2), Duration.ofSeconds(10), Duration.ofSeconds(2), 10,
+                new KeycloakAdminProperties.CircuitBreaker(10, 5, 50, Duration.ofSeconds(30)), List.of("realm-management", "broker"));
     }
 
     private static CredentialRepresentation credential(String id, String type, String label, long createdDate) {
