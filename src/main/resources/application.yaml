@@ -135,7 +135,7 @@ app:
     pool-size: ${KEYCLOAK_POOL_SIZE:10}
     # El circuito 'keycloak' alrededor de toda llamada a la Admin API: con Keycloak caido, pasados
     # los umbrales las llamadas fallan al instante con el 503 KC-503 de siempre. Cuenta como fallo
-    # que Keycloak no responda o responda 5xx; un 404, un 409 o un 400 no cuentan. No corta una
+    # que Keycloak no responda o responda 502, 503 o 504; un 404, un 409, un 400 o un 500 no cuentan. No corta una
     # llamada en curso (no hay timeout aqui): las mutaciones no son idempotentes.
     circuit-breaker:
       sliding-window-size: ${APP_KEYCLOAK_CB_SLIDING_WINDOW_SIZE:10}
