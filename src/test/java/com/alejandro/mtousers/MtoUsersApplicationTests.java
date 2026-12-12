@@ -6,6 +6,9 @@ import com.alejandro.mtousers.messaging.UsersEventPublisher;
 import com.alejandro.mtousers.service.ProfileService;
 import com.alejandro.mtousers.service.RoleService;
 import com.alejandro.mtousers.service.UserService;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.keycloak.admin.client.Keycloak;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -42,6 +45,25 @@ class MtoUsersApplicationTests {
         assertNotNull(context.getBean(UserService.class));
         assertNotNull(context.getBean(RoleService.class));
         assertNotNull(context.getBean(ProfileService.class));
+    }
+
+    /**
+     * El circuito {@code keycloak} existe con el gateway, cerrado, y su estado sale por las metricas
+     * ({@code resilience4j_circuitbreaker_state} en Prometheus).
+     */
+    @Test
+    void theKeycloakCircuitIsRegisteredClosedAndItsStateIsAMetric() {
+        CircuitBreaker circuit = context.getBean(CircuitBreakerRegistry.class).getAllCircuitBreakers().stream()
+                .filter(candidate -> candidate.getName().equals("keycloak"))
+                .findFirst().orElseThrow();
+
+        assertEquals(CircuitBreaker.State.CLOSED, circuit.getState());
+        assertEquals(1.0, context.getBean(MeterRegistry.class).get("resilience4j.circuitbreaker.state")
+                .tag("name", "keycloak").tag("state", "closed").gauge().value());
+        assertNotNull(context.getBean(MeterRegistry.class).get("resilience4j.circuitbreaker.not.permitted.calls")
+                .tag("name", "keycloak").counter());
+        assertNotNull(context.getBean(MeterRegistry.class).get("resilience4j.circuitbreaker.calls")
+                .tag("name", "keycloak").tag("kind", "ignored").timer());
     }
 
     @Test

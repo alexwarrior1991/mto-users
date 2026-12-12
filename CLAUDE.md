@@ -40,10 +40,15 @@ Packages under `com.alejandro.mtousers`:
 - `configuration/security` — Keycloak resource server, same pieces as the siblings:
   `SecurityConfiguration` (route rules), `SecurityRoles` (constants), `KeycloakJwtAuthenticationConverter`
   (client roles → `ROLE_X`/`ROLE_CLIENT_X`, realm roles only `ROLE_REALM_X`), `JwtAudienceValidator`,
+  `KeycloakHttpProperties`/`KeycloakHttpClients` (`app.keycloak.http.jwk-set-*`: the JWK Set download
+  with 2 s / 3 s instead of the decoder's 30 s / 30 s, the same names as the siblings),
   `CurrentUserService`, `RestAuthenticationEntryPoint`/`RestAccessDeniedHandler` (401/403 through the advice).
 - `configuration/keycloak` — `KeycloakAdminProperties` (`app.keycloak.*`) and
   `KeycloakAdminClientConfiguration`: builds the `Keycloak` admin client bean (client_credentials with
-  `mto-users-svc`, timeouts via `ResteasyClientBuilderImpl`) and the `KeycloakAdminGateway` bean.
+  `mto-users-svc`, timeouts via `ResteasyClientBuilderImpl`: connect, read and the checkout of a pooled
+  connection, which RESTEasy leaves without a limit by default; the library's token request uses the
+  same client), the circuit breaker `keycloak` (plain Resilience4j, `app.keycloak.circuit-breaker.*`,
+  with its Micrometer binder) and the `KeycloakAdminGateway` bean.
 - `configuration/web` — `CorrelationIdFilter` (`X-Correlation-Id` → MDC `correlationId`), OpenAPI.
 - `configuration/messaging` — `UsersMessagingProperties` (`app.rabbitmq.*`: the switch, the exchange,
   the publisher's queue capacity, confirm timeout, retry delays and drain timeout),
@@ -56,7 +61,8 @@ Packages under `com.alejandro.mtousers`:
   wraps the admin client and translates every JAX-RS failure (`call(...)`): 404 → `UserNotFound`/
   `ClientNotFound`/`ProfileNotFound`, 409 → `UserAlreadyExists`, 400 → `KeycloakRequest`, 401/403 or
   OAuth client errors → `KeycloakAccess` (502), other `WebApplicationException` → `KeycloakUpstream`
-  (502), `ProcessingException` → `KeycloakUnavailable` (503). `UsersQueryResource` is a custom
+  (502), `ProcessingException` → `KeycloakUnavailable` (503). Every call runs inside the circuit
+  `keycloak`, which only decides whether the call goes out (open → the same 503 `KC-503`). `UsersQueryResource` is a custom
   JAX-RS proxy (`Keycloak.proxy`) because no `UsersResource.search` overload combines `search` with
   `enabled`/`emailVerified`. Nothing from `org.keycloak` leaves `keycloak/` and `mapper/`.
 - `messaging` — the envelope shared with the siblings (`AsynchronousMessage`, `DomainEvent`,
@@ -131,6 +137,14 @@ Packages under `com.alejandro.mtousers`:
 - **A credential never carries its secret nor how it is stored**: Keycloak withholds `secretData`,
   and `credentialData` (hash algorithm and parameters) is dropped in the mapper. Removing one is
   audited with its type, which is why the service resolves it in the user's own list first.
+- **The circuit `keycloak` never cuts a call in course: no `TimeLimiter`**, and therefore no Spring
+  Cloud CircuitBreaker (which wraps every call in one, on another thread). The mutations are not
+  idempotent, and of an abandoned one nobody would know whether Keycloak applied it; the deadline of a
+  call is the HTTP client's. Only an outage counts as a failure (`KeycloakAdminClientGateway.isOutage`:
+  no answer, or a 502, 503 or 504); a 404, a 409, a 400, the service account refused **and a 500 or any
+  other 5xx** are ignored, neither failure nor success: a 500 belongs to one request (the actions email
+  of a realm without SMTP is always one), and counting it opened the circuit for every route. A new
+  exception that means "Keycloak is down" goes into `isOutage`.
 - The service account uses the realm `mto` (`mto-users-svc`), never the `master` realm.
 - Jackson 2 is on the classpath only for RESTEasy. The API is serialized with Jackson 3; do not add
   `spring-boot-jackson2`. The YAML/JAXB providers of the admin client are excluded on purpose.

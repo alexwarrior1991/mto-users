@@ -14,6 +14,8 @@ import com.alejandro.mtousers.exception.SessionNotFoundException;
 import com.alejandro.mtousers.exception.UserAlreadyExistsException;
 import com.alejandro.mtousers.exception.UserNotFoundException;
 import com.alejandro.mtousers.exception.UsersException;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.NotAuthorizedException;
 import jakarta.ws.rs.NotFoundException;
@@ -48,6 +50,13 @@ import java.util.function.Supplier;
  * tienen un significado concreto —el usuario, el cliente o el rol pedidos no existen— los
  * traducen los propios métodos, porque solo ellos saben qué se estaba buscando.</p>
  *
+ * <p>Y toda llamada pasa por el circuito {@code keycloak}: con Keycloak caído, tras los umbrales
+ * de {@code app.keycloak.circuit-breaker} las llamadas fallan al instante con el mismo 503
+ * {@code KC-503} en vez de ocupar cada una un hilo y una conexión del pool hasta su plazo. El
+ * circuito solo decide si se llama: corre la llamada en el hilo de la petición y <b>no la corta
+ * en curso</b> (no hay {@code TimeLimiter}), porque las mutaciones no son idempotentes y de una
+ * cortada no se sabría si Keycloak la aplicó; el plazo de cada llamada es el del cliente HTTP.</p>
+ *
  * <p>{@code UsersResource.create()} devuelve un {@code Response} en vez de lanzar: se lee el
  * estado, se saca el id de {@code Location} y se cierra siempre, porque un {@code Response} sin
  * cerrar retiene una conexión del pool.</p>
@@ -67,8 +76,10 @@ public class KeycloakAdminClientGateway implements KeycloakAdminGateway {
     private final RealmResource realm;
     private final UsersQueryResource usersQuery;
     private final KeycloakAdminProperties properties;
+    private final CircuitBreaker circuitBreaker;
 
-    public KeycloakAdminClientGateway(Keycloak keycloak, KeycloakAdminProperties properties) {
+    public KeycloakAdminClientGateway(Keycloak keycloak, KeycloakAdminProperties properties, CircuitBreaker circuitBreaker) {
+        this.circuitBreaker = circuitBreaker;
         this.realm = keycloak.realm(properties.realm());
         this.usersQuery = keycloak.proxy(UsersQueryResource.class, URI.create(properties.adminRealmUrl() + "/users"));
         this.properties = properties;
@@ -418,6 +429,29 @@ public class KeycloakAdminClientGateway implements KeycloakAdminGateway {
      */
     private <T> T call(String operation, Supplier<T> action) {
         try {
+            return circuitBreaker.executeSupplier(() -> translated(operation, action));
+        } catch (CallNotPermittedException open) {
+            throw new KeycloakUnavailableException("Keycloak is not answering (circuit '" + circuitBreaker.getName()
+                    + "' is open): not trying to " + operation + " until it is tried again", open);
+        }
+    }
+
+    /**
+     * Lo que el circuito {@code keycloak} cuenta como fallo: Keycloak no respondió (conexión
+     * rechazada, plazo agotado, pool sin conexión libre) o lo que llegó fue un 502, un 503 o un
+     * 504, que es Keycloak (o el proxy que tiene delante) diciendo que no está. Todo lo demás —un
+     * 404, un 409, un 400, la cuenta de servicio rechazada, y también un 500 o cualquier otro 5xx—
+     * es Keycloak respondiendo a esa petición, y el circuito lo ignora: ni fallo ni éxito. Un 500
+     * es de una petición concreta (el correo de acciones en un realm sin SMTP lo es siempre): si
+     * contara, tres correos seguidos dejarían toda la administración en 503 durante 30 s.
+     */
+    public static boolean isOutage(Throwable failure) {
+        return failure instanceof KeycloakUnavailableException
+                || (failure instanceof KeycloakUpstreamException upstream && upstream.isUnavailable());
+    }
+
+    private <T> T translated(String operation, Supplier<T> action) {
+        try {
             return action.get();
         } catch (UsersException translated) {
             throw translated;
@@ -447,7 +481,7 @@ public class KeycloakAdminClientGateway implements KeycloakAdminGateway {
         }
         LOGGER.warn("Keycloak answered HTTP {} while trying to {}: {}", status, operation, detail);
         return new KeycloakUpstreamException("Keycloak answered HTTP " + status + " while trying to " + operation
-                + (detail == null ? "" : ": " + detail), cause);
+                + (detail == null ? "" : ": " + detail), cause, status == 502 || status == 503 || status == 504);
     }
 
     private static int status(WebApplicationException exception) {
