@@ -79,9 +79,12 @@ Una petición a esta API nunca espera a Keycloak sin plazo, y con Keycloak caíd
   cuando de las últimas 10 llamadas (con 5 como mínimo) la mitad falla, abre 30 s y las llamadas
   fallan al instante con el mismo 503 `KC-503`, sin ocupar un hilo ni una conexión hasta su plazo;
   después deja pasar unas pocas de prueba (`app.keycloak.circuit-breaker.*`). Cuenta como fallo que
-  Keycloak no responda (`KC-503`) o responda un 5xx; un 404, un 409, un 400, cualquier otro estado
-  o la cuenta de servicio rechazada son Keycloak respondiendo y **no cuentan**, ni como fallo ni como
-  éxito. **No hay `TimeLimiter`**: el circuito decide si se llama, pero no corta una llamada en
+  Keycloak no responda (`KC-503`) o que llegue un 502, un 503 o un 504 (Keycloak, o el proxy que tiene
+  delante, diciendo que no está); un 404, un 409, un 400, la cuenta de servicio rechazada y cualquier
+  otro estado, **también un 500**, son Keycloak respondiendo a esa petición y **no cuentan**, ni como
+  fallo ni como éxito. Un 500 es de una petición concreta (el correo de acciones en un realm sin SMTP
+  lo es siempre, `KC-502`): si contara, tres correos seguidos dejarían toda la administración en 503
+  durante 30 s. **No hay `TimeLimiter`**: el circuito decide si se llama, pero no corta una llamada en
   curso, porque las mutaciones no son idempotentes y de una cortada no se sabría si Keycloak la
   aplicó. Por eso es Resilience4j tal cual y no Spring Cloud CircuitBreaker, que envuelve cada
   llamada en uno. Su estado sale en `/actuator/prometheus` (`resilience4j_circuitbreaker_state{name="keycloak"}`).

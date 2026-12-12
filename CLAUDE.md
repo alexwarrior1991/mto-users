@@ -141,8 +141,10 @@ Packages under `com.alejandro.mtousers`:
   Cloud CircuitBreaker (which wraps every call in one, on another thread). The mutations are not
   idempotent, and of an abandoned one nobody would know whether Keycloak applied it; the deadline of a
   call is the HTTP client's. Only an outage counts as a failure (`KeycloakAdminClientGateway.isOutage`:
-  no answer, or a 5xx); a 404, a 409, a 400 or the service account refused are ignored, neither failure
-  nor success. A new exception that means "Keycloak is down" goes into `isOutage`.
+  no answer, or a 502, 503 or 504); a 404, a 409, a 400, the service account refused **and a 500 or any
+  other 5xx** are ignored, neither failure nor success: a 500 belongs to one request (the actions email
+  of a realm without SMTP is always one), and counting it opened the circuit for every route. A new
+  exception that means "Keycloak is down" goes into `isOutage`.
 - The service account uses the realm `mto` (`mto-users-svc`), never the `master` realm.
 - Jackson 2 is on the classpath only for RESTEasy. The API is serialized with Jackson 3; do not add
   `spring-boot-jackson2`. The YAML/JAXB providers of the admin client are excluded on purpose.

@@ -438,13 +438,16 @@ public class KeycloakAdminClientGateway implements KeycloakAdminGateway {
 
     /**
      * Lo que el circuito {@code keycloak} cuenta como fallo: Keycloak no respondió (conexión
-     * rechazada, plazo agotado, pool sin conexión libre) o respondió con un 5xx. Todo lo demás
-     * —un 404, un 409, un 400, la cuenta de servicio rechazada— es Keycloak respondiendo, y el
-     * circuito lo ignora: ni fallo ni éxito.
+     * rechazada, plazo agotado, pool sin conexión libre) o lo que llegó fue un 502, un 503 o un
+     * 504, que es Keycloak (o el proxy que tiene delante) diciendo que no está. Todo lo demás —un
+     * 404, un 409, un 400, la cuenta de servicio rechazada, y también un 500 o cualquier otro 5xx—
+     * es Keycloak respondiendo a esa petición, y el circuito lo ignora: ni fallo ni éxito. Un 500
+     * es de una petición concreta (el correo de acciones en un realm sin SMTP lo es siempre): si
+     * contara, tres correos seguidos dejarían toda la administración en 503 durante 30 s.
      */
     public static boolean isOutage(Throwable failure) {
         return failure instanceof KeycloakUnavailableException
-                || (failure instanceof KeycloakUpstreamException upstream && upstream.isServerError());
+                || (failure instanceof KeycloakUpstreamException upstream && upstream.isUnavailable());
     }
 
     private <T> T translated(String operation, Supplier<T> action) {
@@ -478,7 +481,7 @@ public class KeycloakAdminClientGateway implements KeycloakAdminGateway {
         }
         LOGGER.warn("Keycloak answered HTTP {} while trying to {}: {}", status, operation, detail);
         return new KeycloakUpstreamException("Keycloak answered HTTP " + status + " while trying to " + operation
-                + (detail == null ? "" : ": " + detail), cause, status >= 500);
+                + (detail == null ? "" : ": " + detail), cause, status == 502 || status == 503 || status == 504);
     }
 
     private static int status(WebApplicationException exception) {

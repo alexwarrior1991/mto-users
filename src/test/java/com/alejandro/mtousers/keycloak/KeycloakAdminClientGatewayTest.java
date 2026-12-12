@@ -24,6 +24,7 @@ import jakarta.ws.rs.InternalServerErrorException;
 import jakarta.ws.rs.NotAuthorizedException;
 import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.ProcessingException;
+import jakarta.ws.rs.ServerErrorException;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.apache.http.conn.ConnectionPoolTimeoutException;
@@ -297,21 +298,48 @@ class KeycloakAdminClientGatewayTest {
         verify(user, never()).remove();
     }
 
-    /** Un 5xx de Keycloak tambien es Keycloak fallando: 502 las primeras, y el circuito abre. */
+    /**
+     * Un 502, un 503 o un 504 son Keycloak (o su proxy) diciendo que no esta: abren el circuito
+     * como la falta de respuesta. Un 500 no: es la respuesta a una peticion concreta. El correo de
+     * acciones en un realm sin SMTP es siempre un 500 (502 {@code KC-502} hacia fuera), y contado
+     * como caida, el tercero dejaba toda la administracion en 503 {@code KC-503} durante 30 s.
+     */
     @Test
-    void aKeycloakThatAnswers5xxOpensTheCircuitToo() {
-        when(user.toRepresentation()).thenThrow(new InternalServerErrorException());
+    void a500OfOneRequestLeavesTheCircuitClosedAndARepeated503OpensIt() {
+        UserRepresentation ana = user("ana");
+        when(user.toRepresentation()).thenReturn(ana);
+        doThrow(new InternalServerErrorException(json(500, Map.of("errorMessage", "Failed to send execute actions email"))))
+                .when(user).executeActionsEmail(any(), any(), any(), anyList());
 
-        for (int call = 0; call < 5; call++) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            assertSame(ana, gateway.findUser(USER_ID));
+            KeycloakUpstreamException failure = assertThrows(KeycloakUpstreamException.class,
+                    () -> gateway.executeActionsEmail(USER_ID, List.of("UPDATE_PASSWORD"), null, null, null));
+            assertFalse(KeycloakAdminClientGateway.isOutage(failure), "Un 500 es una respuesta, no una caida");
+        }
+
+        assertEquals(CircuitBreaker.State.CLOSED, circuitBreaker.getState());
+        assertEquals(0, circuitBreaker.getMetrics().getNumberOfFailedCalls(), "El 500: ni fallo ni exito");
+        assertEquals(3, circuitBreaker.getMetrics().getNumberOfSuccessfulCalls());
+        assertSame(ana, gateway.findUser(USER_ID));
+
+        circuitBreaker.reset();
+        int[] gatewayStatuses = {503, 502, 504, 503, 503};
+        when(user.toRepresentation()).thenAnswer(invocation -> {
+            throw new ServerErrorException(json(gatewayStatuses[(int) circuitBreaker.getMetrics().getNumberOfFailedCalls()],
+                    Map.of()));
+        });
+        for (int call = 0; call < gatewayStatuses.length; call++) {
             assertThrows(KeycloakUpstreamException.class, () -> gateway.findUser(USER_ID));
         }
 
         assertEquals(CircuitBreaker.State.OPEN, circuitBreaker.getState());
-        assertThrows(KeycloakUnavailableException.class, () -> gateway.findUser(USER_ID));
+        KeycloakUnavailableException open = assertThrows(KeycloakUnavailableException.class, () -> gateway.findUser(USER_ID));
+        assertInstanceOf(CallNotPermittedException.class, open.getCause());
     }
 
     /**
-     * Un 404, un 409, un 400, un estado sin traduccion que no es 5xx o la cuenta de servicio
+     * Un 404, un 409, un 400, un estado sin traduccion que no es 502, 503 ni 504 o la cuenta de servicio
      * rechazada son Keycloak respondiendo: el circuito los ignora y no abre por muchos que lleguen.
      */
     @Test

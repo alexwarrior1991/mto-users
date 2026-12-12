@@ -83,8 +83,8 @@ public class KeycloakAdminClientConfiguration {
      * y la abandona al vencer, y aquí una mutación abandonada no se sabe si Keycloak la aplicó.
      *
      * <p>Solo cuenta como fallo lo que dice que Keycloak no está ({@link
-     * KeycloakAdminClientGateway#isOutage}); una respuesta de negocio (404, 409, 400) o la cuenta de
-     * servicio rechazada se ignoran, ni fallo ni éxito.</p>
+     * KeycloakAdminClientGateway#isOutage}); una respuesta de negocio (404, 409, 400), la cuenta de
+     * servicio rechazada o un 500 de una petición concreta se ignoran, ni fallo ni éxito.</p>
      */
     @Bean
     public CircuitBreakerRegistry keycloakCircuitBreakerRegistry(KeycloakAdminProperties properties) {
