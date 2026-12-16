@@ -11,6 +11,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.keycloak.admin.client.Keycloak;
+import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
@@ -98,4 +99,17 @@ class MtoUsersApplicationTests {
         assertFalse(converters.stream().anyMatch(converter -> converter.getClass().getSimpleName().equals("MappingJackson2HttpMessageConverter")),
                 "Ningún conversor JSON de Jackson 2 para la API: " + converters);
     }
+
+    /**
+     * The deadline of {@code spring.rabbitmq.connection-timeout} reaches the factory the broker is
+     * connected with: without it the RabbitMQ client waits 60 s for a host that does not route. No
+     * broker is needed: the factory does not connect until somebody uses it.
+     */
+    @Test
+    void aConnectionToTheBrokerIsNotWaitedForWithoutADeadline() {
+        CachingConnectionFactory factory = context.getBean(CachingConnectionFactory.class);
+
+        assertEquals(5000, factory.getRabbitConnectionFactory().getConnectionTimeout());
+    }
+
 }
