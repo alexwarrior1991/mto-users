@@ -423,9 +423,9 @@ realm y no del usuario, así que sin ella un id ajeno —de otra persona— se c
 
 ### Sesiones offline: lo que no cierra «cerrar todas»
 
-Un token emitido con el scope `offline_access` está hecho para sobrevivir al cierre de sesión, y lo
-hace: **no abre sesión normal** (no sale en `GET /sessions`), **no lo cierra** `DELETE /sessions` y
-sigue refrescándose después. Por eso tiene su propio recurso, con la misma forma que el anterior:
+Un token emitido con el scope `offline_access` está hecho para sobrevivir al cierre de sesión:
+**no abre sesión normal** (no sale en `GET /sessions`) y `DELETE /sessions` **no cierra su sesión**,
+que sigue listada. Por eso tiene su propio recurso, con la misma forma que el anterior:
 
 ```
 GET    /api/v1/users/{userId}/offline-sessions
@@ -433,9 +433,19 @@ DELETE /api/v1/users/{userId}/offline-sessions
 DELETE /api/v1/users/{userId}/offline-sessions/{sessionId}
 ```
 
+**`DELETE /sessions` deja sin refresco los tokens offline anteriores, pero no todos, y no cierra
+nada de ellos.** Detrás está el logout de usuario de Keycloak, que además de cerrar las sesiones
+normales fija el `notBefore` del usuario al segundo en curso, y al refrescar Keycloak rechaza
+(`400 invalid_grant`, `Stale token`) todo token cuyo `iat` sea **menor** que ese segundo. Un token
+offline emitido en un segundo anterior deja, pues, de refrescarse; uno emitido en el mismo segundo
+que el cierre, o después, sigue valiendo. En los dos casos la sesión offline sigue abierta y listada.
+Cerrar una sesión suelta (`DELETE /sessions/{sessionId}`) no fija ningún `notBefore`.
+
 **Deshabilitar a alguien no revoca nada.** Mientras está deshabilitado, Keycloak bloquea el
-refresco; al volver a habilitarlo, el mismo token offline vuelve a funcionar. Lo único que lo mata
-es cerrar su sesión offline. Así que dar de baja de verdad son tres llamadas, y en este orden:
+refresco; al volver a habilitarlo, el token offline que siguiera valiendo vuelve a funcionar. Lo
+único que lo mata con seguridad, sea cuando sea que se emitió, es cerrar su sesión offline. Así que
+dar de baja de verdad siguen siendo tres llamadas, y en este orden (la tercera cierra lo que la
+segunda deja listado y lo que se emitió en su mismo segundo):
 
 ```
 PATCH  /api/v1/users/{id}/enabled        {"enabled": false}
@@ -541,7 +551,7 @@ SESSION_ID=$(curl -s -H "Authorization: Bearer $TOKEN" "$BASE/$USER_ID/sessions"
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$BASE/$USER_ID/sessions/$SESSION_ID" -H "Authorization: Bearer $TOKEN"
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$BASE/$USER_ID/sessions" -H "Authorization: Bearer $TOKEN"
 
-# Sesiones offline: ver y cerrar (lo que 'DELETE /sessions' no toca)
+# Sesiones offline: ver y cerrar (lo que 'DELETE /sessions' no cierra)
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/$USER_ID/offline-sessions" | jq
 curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$BASE/$USER_ID/offline-sessions" -H "Authorization: Bearer $TOKEN"
 
@@ -651,6 +661,7 @@ Todo se lee del entorno; [`.env.example`](.env.example) lo lista completo.
 | `APP_PROFILES_PREFIX` / `APP_PROFILES_EXCLUDED` | `mto-` / *(vacío)* | Qué roles de realm son perfiles |
 | `APP_SECURITY_EXPOSE_API_DOCS` | `false` (`true` en `dev`) | Swagger sin token |
 | `SPRING_RABBITMQ_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` / `_VIRTUAL_HOST` | `localhost` / `5672` / `guest` / `guest` / `/` (en `prod`, usuario y contraseña sin valor por defecto) | El broker de `mto-platform` |
+| `SPRING_RABBITMQ_CONNECTION_TIMEOUT` | `5s` | Plazo para abrir la conexión con el broker (el cliente de RabbitMQ espera 60 s por defecto). Lo espera el hilo del publicador, nunca la respuesta HTTP |
 | `APP_RABBITMQ_ENABLED` | `true` (`false` en `test`) | Con `false` no se declara ni se publica nada y la aplicación arranca sin broker |
 | `APP_RABBITMQ_USERS_EXCHANGE` | `mto.users.exchange` | Exchange de los eventos |
 | `APP_RABBITMQ_PUBLISHER_QUEUE_CAPACITY` / `_CONFIRM_TIMEOUT` / `_RETRY_DELAYS` / `_DRAIN_TIMEOUT` | `1000` / `10s` / `1s,5s,30s` / `10s` | La cola en memoria, la espera del `ack`, las esperas entre reintentos (tantos reintentos como esperas) y lo que la parada espera a vaciarla |
@@ -752,8 +763,9 @@ broker: el publicador es el NoOp) y
 `KeycloakUsersIT` (contra un Keycloak real: el ciclo de vida completo, que los seis roles de
 `realm-management` bastan, que un perfil llega expandido en el token, que el filtro por atributo
 combina con Y las claves distintas, que la lista de miembros de un rol no expande los compuestos,
-que un login abre una sesión que la API cierra, que un token offline sobrevive al cierre de sesión y
-solo muere al cerrar la suya, y que una credencial se quita por su id).
+que un login abre una sesión que la API cierra, que el cierre de sesión deja sin refresco el token
+offline emitido en un segundo anterior sin cerrar su sesión, que el emitido después solo muere al
+cerrar la suya, y que una credencial se quita por su id).
 
 ---
 

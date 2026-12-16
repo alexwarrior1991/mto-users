@@ -96,7 +96,10 @@ public interface KeycloakAdminGateway {
 
     /**
      * Cierra todas las sesiones <b>normales</b> del usuario. Idempotente: sin sesiones abiertas no
-     * es un error. No toca las offline: para esas, {@link #deleteSession(String, boolean)}.
+     * es un error. No cierra las offline: para esas, {@link #deleteSession(String, boolean)}. Es
+     * el logout de usuario de Keycloak, que además fija su {@code notBefore} al segundo en curso:
+     * un token de refresco, también offline, emitido en un segundo anterior deja de refrescarse
+     * ({@code Stale token}); el del mismo segundo o posterior, no.
      */
     void logoutUser(String userId);
 

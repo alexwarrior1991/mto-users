@@ -33,14 +33,19 @@ public interface UserService {
 
     List<UserSessionResponse> listSessions(String userId);
 
-    /** Cierra todas las sesiones del usuario. Idempotente. */
+    /**
+     * Cierra todas las sesiones normales del usuario. Idempotente. No cierra las offline, aunque
+     * los tokens (también los offline) emitidos en un segundo anterior dejan de refrescarse: el
+     * logout de Keycloak fija el {@code notBefore} del usuario.
+     */
     void revokeAllSessions(String userId);
 
     /** Cierra una sesión concreta, comprobando antes que es de ese usuario. */
     void revokeSession(String userId, String sessionId);
 
     /**
-     * Las sesiones offline del usuario, las de los tokens que sobreviven a cerrar la sesión normal.
+     * Las sesiones offline del usuario, las de los tokens con {@code offline_access}: cerrar las
+     * sesiones normales no las cierra.
      */
     List<UserSessionResponse> listOfflineSessions(String userId);
 

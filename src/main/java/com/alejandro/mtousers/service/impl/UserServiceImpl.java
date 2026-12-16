@@ -171,8 +171,12 @@ class UserServiceImpl implements UserService {
     /**
      * Las sesiones offline no aparecen en {@link #listSessions(String)} ni las cierra
      * {@link #revokeAllSessions(String)}: son las de los tokens con {@code offline_access}, que
-     * estan hechos para sobrevivir al cierre de sesion. Un usuario deshabilitado con un token
-     * offline vivo sigue pudiendo refrescarlo, asi que cerrarlas es su propia operacion.
+     * estan hechos para sobrevivir al cierre de sesion. Ese cierre (el logout de usuario de
+     * Keycloak) fija el {@code notBefore} del usuario y deja sin refresco los tokens emitidos en un
+     * segundo anterior, pero no los del mismo segundo ni los posteriores, y la sesion offline sigue
+     * abierta en todos los casos. Deshabilitar al usuario solo bloquea el refresco mientras dura:
+     * al rehabilitarlo, el token offline que siguiera valiendo vuelve a servir. Cerrarlas es su
+     * propia operacion.
      *
      * <p>Keycloak las consulta cliente a cliente, y el indice de que clientes preguntar son los
      * consentimientos del usuario.</p>

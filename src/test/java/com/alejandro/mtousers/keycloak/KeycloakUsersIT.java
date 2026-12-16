@@ -349,52 +349,86 @@ class KeycloakUsersIT {
     }
 
     /**
-     * El agujero que esto cierra, de punta a punta: un token con {@code offline_access} no abre
-     * sesion normal, sobrevive a cerrar todas las sesiones y sigue refrescandose. Deshabilitar al
-     * usuario solo lo bloquea mientras esta deshabilitado —no revoca nada, al rehabilitarlo vuelve
-     * a servir—, asi que lo unico que lo mata es cerrar su sesion offline.
+     * Lo que le pasa a un token con {@code offline_access}, de punta a punta, tal como lo hace
+     * Keycloak 26.1 (y no como se creyo durante meses):
+     *
+     * <ul>
+     *   <li>No abre sesion normal, y cerrar todas las sesiones no cierra la suya: sigue listada.</li>
+     *   <li>Pero ese cierre es el logout de usuario de Keycloak, que ademas fija el {@code notBefore}
+     *       del usuario al segundo en curso ({@code UserResource.logout}), y el refresco rechaza con
+     *       {@code Stale token} todo token cuyo {@code iat} sea <b>menor</b> que el
+     *       ({@code TokenManager.NotBeforeCheck}: {@code iat < notBefore}, los dos en segundos). Asi
+     *       que el token offline emitido en un segundo anterior al del logout deja de refrescarse; el
+     *       emitido en el mismo segundo, o despues, no.</li>
+     *   <li>El que sobrevive (aqui, uno pedido despues del logout) es el agujero: deshabilitar al
+     *       usuario solo lo bloquea mientras dura, y lo unico que lo mata es cerrar su sesion
+     *       offline.</li>
+     * </ul>
+     *
+     * <p>Este test pedia el token y cerraba las sesiones unos milisegundos despues, y afirmaba que
+     * el token seguia valiendo: solo era verdad cuando las dos cosas caian en el mismo segundo del
+     * reloj de Keycloak, casi siempre. Ahora se espera, a proposito, a que ese reloj cambie de
+     * segundo antes del logout, y el caso del mismo segundo, que no se puede provocar, no se prueba.</p>
      */
     @Test
-    void anOfflineTokenSurvivesTheLogoutAndDiesWhenItsOwnSessionIsClosed() throws Exception {
+    void aLogoutStalesTheOfflineTokensIssuedBeforeItAndOnlyClosingItsSessionKillsALaterOne() throws Exception {
         String username = "off." + UUID.randomUUID().toString().substring(0, 8);
         UserResponse user = userService.create(new CreateUserRequest(username, "Olga", "Offline",
                 username + "@mto.local", true, true, null, null, null));
         userService.resetPassword(user.id(), new ResetPasswordRequest("Secreta.123", false));
 
-        String refreshToken = offlineTokenFor(username, "Secreta.123");
+        String earlierToken = offlineTokenFor(username, "Secreta.123");
+        String earlierSession = decode(earlierToken).get("sid").asString();
         assertTrue(userService.listSessions(user.id()).isEmpty(), "Un token offline no deja sesion normal");
 
         List<UserSessionResponse> offline = userService.listOfflineSessions(user.id());
         assertEquals(1, offline.size());
+        assertEquals(earlierSession, offline.getFirst().id());
         assertEquals(username, offline.getFirst().username());
         assertEquals(List.of("mto-test-frontend"), offline.getFirst().clients());
         assertNotNull(offline.getFirst().startedAt());
+        assertEquals(200, refreshStatus(earlierToken), "Antes del logout se refresca");
 
-        // Cerrar todas las sesiones no lo toca: sigue refrescandose, que es justo el problema.
+        // El logout compara en segundos: hasta que el reloj de Keycloak no pasa del segundo en el
+        // que emitio el token, cerrar las sesiones no lo alcanza.
+        awaitServerSecondAfter(decode(earlierToken).get("iat").asLong(), username, "Secreta.123");
+
+        // Cerrar todas las sesiones no cierra la offline, que sigue listada, pero su token, emitido
+        // en un segundo anterior, ya no se refresca.
         userService.revokeAllSessions(user.id());
-        assertEquals(1, userService.listOfflineSessions(user.id()).size());
-        assertEquals(200, refreshStatus(refreshToken));
+        assertTrue(userService.listSessions(user.id()).isEmpty());
+        assertEquals(List.of(earlierSession), sessionIdsOf(userService.listOfflineSessions(user.id())),
+                "La sesion offline sigue ahi");
+        HttpResponse<String> stale = refresh(earlierToken);
+        assertEquals(400, stale.statusCode(), stale.body());
+        assertTrue(stale.body().contains("Stale token"), stale.body());
+
+        // Un token emitido desde el logout (iat >= notBefore) no lo toca nadie mas que su sesion.
+        String laterToken = offlineTokenFor(username, "Secreta.123");
+        String laterSession = decode(laterToken).get("sid").asString();
+        assertEquals(200, refreshStatus(laterToken));
+        assertEquals(2, userService.listOfflineSessions(user.id()).size());
 
         // Deshabilitar bloquea el refresco mientras dura, pero no revoca nada: al rehabilitar
         // vuelve a servir. Deshabilitar no es revocar.
         userService.setEnabled(user.id(), false);
-        assertEquals(400, refreshStatus(refreshToken));
-        assertEquals(1, userService.listOfflineSessions(user.id()).size(), "La sesion offline sigue viva");
+        assertEquals(400, refreshStatus(laterToken));
+        assertEquals(2, userService.listOfflineSessions(user.id()).size(), "Las sesiones offline siguen vivas");
         userService.setEnabled(user.id(), true);
-        assertEquals(200, refreshStatus(refreshToken));
+        assertEquals(200, refreshStatus(laterToken));
 
-        String sessionId = offline.getFirst().id();
         assertThrows(SessionNotFoundException.class, () -> userService.revokeOfflineSession(user.id(), "no-es-suya"));
-        assertEquals(1, userService.listOfflineSessions(user.id()).size());
+        assertEquals(2, userService.listOfflineSessions(user.id()).size());
 
-        userService.revokeOfflineSession(user.id(), sessionId);
-        assertTrue(userService.listOfflineSessions(user.id()).isEmpty());
-        assertEquals(400, refreshStatus(refreshToken), "Y ahora el token offline ya no vale");
-        assertThrows(SessionNotFoundException.class, () -> userService.revokeOfflineSession(user.id(), sessionId));
+        userService.revokeOfflineSession(user.id(), laterSession);
+        assertEquals(List.of(earlierSession), sessionIdsOf(userService.listOfflineSessions(user.id())));
+        assertEquals(400, refreshStatus(laterToken), "Y ahora el token offline ya no vale");
+        assertThrows(SessionNotFoundException.class, () -> userService.revokeOfflineSession(user.id(), laterSession));
 
-        // Cerrar todas es idempotente, tambien sin ninguna abierta.
+        // Cerrar todas se lleva tambien la del token que el logout dejo sin refresco, y es
+        // idempotente, tambien sin ninguna abierta.
         offlineTokenFor(username, "Secreta.123");
-        assertEquals(1, userService.listOfflineSessions(user.id()).size());
+        assertEquals(2, userService.listOfflineSessions(user.id()).size());
         userService.revokeAllOfflineSessions(user.id());
         assertTrue(userService.listOfflineSessions(user.id()).isEmpty());
         userService.revokeAllOfflineSessions(user.id());
@@ -469,8 +503,35 @@ class KeycloakUsersIT {
     }
 
     private static int refreshStatus(String refreshToken) throws Exception {
+        return refresh(refreshToken).statusCode();
+    }
+
+    private static HttpResponse<String> refresh(String refreshToken) throws Exception {
         return token("grant_type=refresh_token&client_id=mto-test-frontend&refresh_token="
-                + URLEncoder.encode(refreshToken, StandardCharsets.UTF_8)).statusCode();
+                + URLEncoder.encode(refreshToken, StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Espera a que el reloj de Keycloak pase del segundo {@code issuedAt}, y lo comprueba con el
+     * {@code iat} de un token recien pedido: es el mismo reloj ({@code Time.currentTime()}) con el
+     * que el logout fija el {@code notBefore}. Primero duerme lo que falta segun el reloj de aqui,
+     * que es el del contenedor salvo deriva, y luego pregunta; como mucho diez segundos. Cada
+     * pregunta abre una sesion normal, que el logout que viene despues cierra.
+     */
+    private static void awaitServerSecondAfter(long issuedAt, String username, String password) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+        long untilNextSecond = (issuedAt + 1) * 1000 - System.currentTimeMillis();
+        if (untilNextSecond > 0) {
+            Thread.sleep(Math.min(untilNextSecond, 2000));
+        }
+        while (decode(tokenFor(username, password)).get("iat").asLong() <= issuedAt) {
+            assertTrue(System.nanoTime() < deadline, "El reloj de Keycloak no ha pasado del segundo " + issuedAt);
+            Thread.sleep(100);
+        }
+    }
+
+    private static List<String> sessionIdsOf(List<UserSessionResponse> sessions) {
+        return sessions.stream().map(UserSessionResponse::id).toList();
     }
 
     private static int tokenStatus(String username, String password) throws Exception {

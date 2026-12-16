@@ -144,7 +144,8 @@ public class UserController {
     }
 
     @DeleteMapping("/{userId}/sessions")
-    @Operation(summary = "Close every session of a user", description = "Idempotent: a user with no open session is not an error. Disabling a user does not close the sessions already open, this does.")
+    @Operation(summary = "Close every session of a user", description = "Idempotent: a user with no open session is not an error. Disabling a user does not close the sessions already open, this does. "
+                    + "It does not close offline sessions, although refresh tokens (offline ones included) issued in an earlier second than this call stop refreshing.")
     @ApiResponse(responseCode = "204", description = "Sessions closed")
     public ResponseEntity<Void> revokeAllSessions(@PathVariable @Pattern(regexp = USER_ID_PATTERN, message = USER_ID_MESSAGE) String userId) {
         userService.revokeAllSessions(userId);
@@ -164,16 +165,16 @@ public class UserController {
     @GetMapping("/{userId}/offline-sessions")
     @Operation(summary = "Offline sessions of a user",
             description = "The sessions of tokens issued with the offline_access scope. They do not appear under "
-                    + "/sessions and closing every session does not close these: an offline token survives that by "
-                    + "design, and even survives disabling the user. Looked up client by client, because that is how "
-                    + "Keycloak exposes them.")
+                    + "/sessions and closing every session does not close these: it only stops the refresh of the "
+                    + "offline tokens issued in an earlier second, and disabling the user blocks the refresh only "
+                    + "while it lasts. Looked up client by client, because that is how Keycloak exposes them.")
     public List<UserSessionResponse> listOfflineSessions(@PathVariable @Pattern(regexp = USER_ID_PATTERN, message = USER_ID_MESSAGE) String userId) {
         return userService.listOfflineSessions(userId);
     }
 
     @DeleteMapping("/{userId}/offline-sessions")
     @Operation(summary = "Close every offline session of a user",
-            description = "Idempotent. Revoking these is what makes the offline refresh token stop working. To take "
+            description = "Idempotent. Revoking these is what makes every offline refresh token stop working, whenever it was issued. To take "
                     + "someone out completely: PATCH /enabled, DELETE /sessions and DELETE /offline-sessions.")
     @ApiResponse(responseCode = "204", description = "Offline sessions closed")
     public ResponseEntity<Void> revokeAllOfflineSessions(@PathVariable @Pattern(regexp = USER_ID_PATTERN, message = USER_ID_MESSAGE) String userId) {
