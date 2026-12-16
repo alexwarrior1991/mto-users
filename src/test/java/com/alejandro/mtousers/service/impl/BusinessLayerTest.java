@@ -250,7 +250,8 @@ class BusinessLayerTest {
     }
 
     /**
-     * Las sesiones offline no salen en /sessions ni las cierra el logout: hay que buscarlas cliente
+     * Las sesiones offline no salen en /sessions ni las cierra el logout (que solo deja sin
+     * refresco los tokens emitidos en un segundo anterior): hay que buscarlas cliente
      * a cliente, y los clientes salen de los consentimientos.
      */
     @Test

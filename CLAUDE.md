@@ -129,11 +129,18 @@ Packages under `com.alejandro.mtousers`:
   (`DELETE /realms/{realm}/sessions/{id}`) belongs to the realm, so a foreign session id would close
   someone else's session. Offline sessions go through the same check with `offline=true`.
 - **Offline sessions are a separate resource on purpose.** A token with `offline_access` opens no
-  regular session, survives `DELETE /sessions`, and disabling the user only blocks the refresh while
-  it lasts — re-enabling brings it back. Only closing the offline session revokes it, so taking
-  somebody out is three calls (`PATCH /enabled`, `DELETE /sessions`, `DELETE /offline-sessions`) and
-  that is documented rather than folded into one. Keycloak has no per-user offline session list:
-  the clients to ask come from the user's consents (`Offline Token` grants).
+  regular session, and `DELETE /sessions` does not close its offline session, which stays listed.
+  That call is Keycloak's user logout, which also sets the user's `notBefore` to the current second
+  (`UserResource.logout`), and a refresh is refused (`Stale token`) when the token's `iat` is
+  **lower** than it (`TokenManager.NotBeforeCheck`, both in seconds): an offline token issued in an
+  earlier second stops refreshing, one issued in the same second or later keeps working. Disabling
+  the user only blocks the refresh while it lasts — re-enabling brings it back. Only closing the
+  offline session revokes it whenever it was issued, so taking somebody out is three calls
+  (`PATCH /enabled`, `DELETE /sessions`, `DELETE /offline-sessions`) and that is documented rather
+  than folded into one. `KeycloakUsersIT` waits for Keycloak's clock to change second before the
+  logout: asserting on a token and a logout a few milliseconds apart depends on which second each
+  falls in. Keycloak has no per-user offline session list: the clients to ask come from the user's
+  consents (`Offline Token` grants).
 - **A credential never carries its secret nor how it is stored**: Keycloak withholds `secretData`,
   and `credentialData` (hash algorithm and parameters) is dropped in the mapper. Removing one is
   audited with its type, which is why the service resolves it in the user's own list first.
