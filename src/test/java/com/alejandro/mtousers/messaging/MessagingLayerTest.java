@@ -649,6 +649,35 @@ class MessagingLayerTest {
             assertSameAsExample(message, "profile-assigned.json");
         }
 
+        /**
+         * The three shapes {@code mto-resources} reads too (its queue {@code mto.resources.users.queue}):
+         * no detail, only the target user.
+         */
+        @Test
+        void aUserDeletedIsPublishedAsTheExample() throws IOException {
+            assertSameAsExample(withoutDetail("7c2e6a10-1b2c-4d3e-8f90-0a1b2c3d4e61", AdminAction.USER_DELETED),
+                    "user-deleted.json");
+        }
+
+        @Test
+        void aUserDisabledIsPublishedAsTheExample() throws IOException {
+            assertSameAsExample(withoutDetail("7c2e6a10-1b2c-4d3e-8f90-0a1b2c3d4e62", AdminAction.USER_DISABLED),
+                    "user-disabled.json");
+        }
+
+        @Test
+        void aUserEnabledIsPublishedAsTheExample() throws IOException {
+            assertSameAsExample(withoutDetail("7c2e6a10-1b2c-4d3e-8f90-0a1b2c3d4e63", AdminAction.USER_ENABLED),
+                    "user-enabled.json");
+        }
+
+        /** As {@code UserServiceImpl} publishes it: the name of the target user and an empty detail. */
+        private AsynchronousMessage<DomainEvent> withoutDetail(String operationId, AdminAction action) {
+            authenticate("usuarios.responsable");
+            MDC.put(CorrelationIdFilter.MDC_KEY, "8c3b8c1a-1111-4222-8333-444444444444");
+            return factory.create(UUID.fromString(operationId), action, USER_ID, "ana.nueva", Map.of());
+        }
+
         /** With a fixed clock the whole envelope is comparable, hash included: the example is exactly what travels. */
         private void assertSameAsExample(AsynchronousMessage<DomainEvent> message, String fileName) throws IOException {
             Path file = examples.resolve(fileName);

@@ -163,11 +163,14 @@ Packages under `com.alejandro.mtousers`:
 - **One event per administrative action, through `AdminAuditLog.record(...)`**, published to the
   durable topic exchange `mto.users.exchange` **after** Keycloak answered. This service only
   publishes: it declares no queue (`mto-notification` owns `mto.notification.users.queue`, bound to
-  `mto.users.#`). The contract (`UsersEventNames`, the `values` keys, the envelope) is consumed by
-  `mto-notification`: keys are only **added**; renaming or removing one, or a routing key, breaks it.
+  `mto.users.#`; `mto-resources` owns `mto.resources.users.queue`, bound to
+  `mto.users.user.deleted`, `.disabled` and `.enabled` only). The contract (`UsersEventNames`, the
+  `values` keys, the envelope) is consumed by those two: keys are only **added**; renaming or removing
+  one, or a routing key, breaks them.
   `README.md` (*Eventos hacia mto-notification*) documents it, and `docs/messaging/examples/` holds one
-  real JSON per event shape, compared by `MessagingLayerTest` with the real factory: a new key
-  changes the example in the same commit.
+  real JSON per event shape (`user-created`, `profile-assigned`, and the three `mto-resources` reads:
+  `user-deleted`, `user-disabled`, `user-enabled`), compared by `MessagingLayerTest` with the real
+  factory: a new key changes the example in the same commit, and both consumers copy it.
 - **No outbox, on purpose**: there is no database to write it in. The publication is best effort
   and loud about what it loses: the envelope is built in the request thread (the only one with the
   token and the MDC), the HTTP response never waits for the broker, and the dispatcher retries with
