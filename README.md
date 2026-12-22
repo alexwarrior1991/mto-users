@@ -577,6 +577,9 @@ Un evento por acción administrativa, en el exchange *topic* durable **`mto.user
 broker de `mto-platform` (el mismo en el que publica `mto-configuration`). Este servicio **solo
 publica**: no declara ninguna cola. La cola es de quien consume (`mto-notification` declara
 `mto.notification.users.queue` y la enlaza a `mto.users.#`), igual que en los datos maestros.
+`mto-resources` consume además tres de ellos en su propia cola, `mto.resources.users.queue`:
+`mto.users.user.deleted`, `mto.users.user.disabled` y `mto.users.user.enabled` (para saber si el
+usuario de una ficha de personal sigue existiendo y activo).
 
 ### El sobre
 
@@ -620,11 +623,13 @@ y aquí no lo hay.
 **Nunca una contraseña, un token ni un secreto**: los servicios no los ponen en el detalle y, por
 si acaso, el sobre rechaza cualquier clave que huela a credencial (`password`, `secret`, `token`,
 `otp`...), lo que haría fallar la petición antes que dejarlo salir. El contrato solo **añade**
-claves: renombrar o quitar una, o una clave de enrutado, rompe a `mto-notification`.
+claves: renombrar o quitar una, o una clave de enrutado, rompe a sus dos consumidores,
+`mto-notification` y `mto-resources`.
 
 Hay un ejemplo real por forma de evento en [`docs/messaging/examples/`](docs/messaging/examples/)
-(`user-created.json`, `profile-assigned.json`), construido por `MessagingLayerTest` con la factoría
-real y comparado con el fichero: una clave nueva cambia el ejemplo en el mismo commit, y el
+(`user-created.json`, `profile-assigned.json`, y los tres que lee `mto-resources`:
+`user-deleted.json`, `user-disabled.json` y `user-enabled.json`), construido por `MessagingLayerTest` con la factoría
+real y comparado con el fichero: una clave nueva cambia el ejemplo en el mismo commit, y cada
 consumidor lo copia como *fixture*.
 
 ### Métricas
