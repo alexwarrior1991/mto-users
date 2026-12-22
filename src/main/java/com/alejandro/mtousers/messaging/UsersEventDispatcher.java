@@ -4,7 +4,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.web.server.context.WebServerGracefulShutdownLifecycle;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.SmartLifecycle;
 
 import java.time.Duration;
@@ -46,7 +46,7 @@ public class UsersEventDispatcher implements SmartLifecycle {
     static final String REASON_SHUTDOWN = "shutdown";
 
     /** Below Boot's graceful shutdown ({@code MAX - 1024}) and its web server start/stop ({@code MAX - 2048}). */
-    static final int PHASE = WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE - 2048;
+    static final int PHASE = WebServerApplicationContext.GRACEFUL_SHUTDOWN_PHASE - 2048;
 
     private static final Logger log = LoggerFactory.getLogger(UsersEventDispatcher.class);
 
