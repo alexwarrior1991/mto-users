@@ -23,7 +23,7 @@ import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
-import org.springframework.boot.web.server.context.WebServerGracefulShutdownLifecycle;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.security.core.authority.AuthorityUtils;
@@ -438,7 +438,7 @@ class MessagingLayerTest {
         void itRunsInAPhaseBelowTheWebServers() {
             UsersEventDispatcher dispatcher = dispatcher(message -> { }, 10);
 
-            assertTrue(dispatcher.getPhase() < WebServerGracefulShutdownLifecycle.SMART_LIFECYCLE_PHASE - 1024,
+            assertTrue(dispatcher.getPhase() < WebServerApplicationContext.GRACEFUL_SHUTDOWN_PHASE - 1024,
                     "Below the graceful shutdown (MAX - 1024) and below the server start/stop (MAX - 2048)");
             assertTrue(dispatcher.isAutoStartup());
         }
